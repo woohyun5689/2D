@@ -1,0 +1,45 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 5815b59935b0cf640b042d637e83a52d, type: 3}
+  m_Name: NeighborhoodHero
+  m_EditorClassIdentifier: Assembly-CSharp::HanRiverRPG.CharacterDefinition
+  characterId: character.bom
+  displayName: "\uBD04\uC774"
+  description: "\uC11C\uC6B8\uC758 \uC624\uB798\uB41C \uACE8\uBAA9\uC744 \uD0D0\uD5D8\uD558\uBA70
+    \uB3D9\uB124\uC758 \uC218\uC218\uAED8\uB07C\uB97C \uD574\uACB0\uD558\uB294 \uC0C8\uB0B4\uAE30
+    \uBAA8\uD5D8\uAC00\uC785\uB2C8\uB2E4."
+  homeRegion: "\uC11C\uC6B8\uD2B9\uBCC4\uC2DC \uC885\uB85C\uAD6C"
+  roleName: "\uACE8\uBAA9 \uBAA8\uD5D8\uAC00"
+  portrait: {fileID: 0}
+  gameplayPrefab: {fileID: 0}
+  animatorController: {fileID: 0}
+  accentColor: {r: 0.96, g: 0.42, b: 0.23, a: 1}
+  visualScale: {x: 1, y: 1}
+  maxHealth: 180
+  maxResource: 120
+  attackPower: 14
+  defense: 5
+  moveSpeed: 6.3
+  jumpForce: 11.5
+  gravityScale: 3
+  startingLevel: 1
+  startingMap: {fileID: 11400000, guid: 2f820c0e120e64548b4aa022d0a96441, type: 2}
+  startingSpawnId: default
+  startingSkills:
+  - {fileID: 11400000, guid: 93b2107f8e59e8340a3638e404c5faa0, type: 2}
+  - {fileID: 11400000, guid: a594ff26268335340bdfe2b635c6ad50, type: 2}
+  - {fileID: 11400000, guid: b8220328be546954f89deee7ba8adcb1, type: 2}
+  - {fileID: 11400000, guid: c999a36648ae7ae4899c8a802548dcdf, type: 2}
+  - {fileID: 11400000, guid: a2be869267c3681448c89b244f35bca4, type: 2}
+  - {fileID: 11400000, guid: 33d30ba18d869b34ab08dd3bc9db445d, type: 2}
+  - {fileID: 11400000, guid: 5dd3cb961ade11e44bf92d9bee9a26d1, type: 2}
+  - {fileID: 11400000, guid: b2c7cb109994efc4194e8853f7a60df2, type: 2}

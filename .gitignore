@@ -104,3 +104,11 @@ InitTestScene*.unity*
 
 # Auto-generated cache in Assets folder
 /[Aa]ssets/[Ss]ceneDependencyCache*
+
+# Project-local working files and rejected image-generation variants.
+/tmp/
+/Exports/*
+!/Exports/CharacterSprites/
+/Exports/CharacterSprites/*
+!/Exports/CharacterSprites/Gana_Walk_9F_HumanStepCycle_Final_v9.png
+!/Exports/CharacterSprites/Gana_Walk_9F_HumanStepCycle_Mirrored_10Seconds_Final_v9.gif

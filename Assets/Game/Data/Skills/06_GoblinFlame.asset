@@ -1,0 +1,35 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: fe7786197e4368e48a4f9b90252f9500, type: 3}
+  m_Name: 06_GoblinFlame
+  m_EditorClassIdentifier: Assembly-CSharp::HanRiverRPG.SkillDefinition
+  skillId: skill.goblin_flame
+  displayName: "\uB3C4\uAE68\uBE44 \uBD88\uAF43"
+  description: "\uC7A5\uB09C\uC2A4\uB7EC\uC6B4 \uD478\uB978 \uBD88\uAF43\uC744 \uC804\uBC29\uC73C\uB85C
+    \uD130\uB728\uB9BD\uB2C8\uB2E4."
+  icon: {fileID: 0}
+  category: 0
+  targetType: 1
+  maxLevel: 10
+  baseDamage: 58
+  damagePerLevel: 6.96
+  hitCount: 1
+  cooldownSeconds: 5.5
+  resourceCost: 27
+  castTimeSeconds: 0
+  range: 4.5
+  areaRadius: 1.3
+  knockbackForce: 5
+  animationTrigger: Skill
+  effectPrefab: {fileID: 0}
+  effectOffset: {x: 0.25, y: -0.45}
+  useSound: {fileID: 0}
