@@ -4,6 +4,7 @@ using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using UnityEngine.Tilemaps;
 
 namespace HanRiverRPG.Editor
 {
@@ -91,7 +92,11 @@ namespace HanRiverRPG.Editor
 
         internal static string GetLayoutPrefabPathForScenePath(string scenePath, string fileName)
         {
-            string normalized = (scenePath ?? string.Empty).Replace('\\', '/');
+            if (!TryNormalizeProjectScenePath(scenePath, out string normalized))
+            {
+                return string.Empty;
+            }
+
             string guid = AssetDatabase.AssetPathToGUID(normalized);
             return string.IsNullOrEmpty(guid) ? string.Empty : $"{SceneLayoutsRoot}/{guid}/{fileName}";
         }
@@ -193,6 +198,12 @@ namespace HanRiverRPG.Editor
             background.transform.SetParent(environment.transform, false);
             GameObject blockMap = new GameObject(BlockMapRootName);
             blockMap.transform.SetParent(environment.transform, false);
+            blockMap.AddComponent<Grid>();
+            GameObject tilemapObject = new GameObject("Solid Path Blocks");
+            tilemapObject.transform.SetParent(blockMap.transform, false);
+            tilemapObject.AddComponent<Tilemap>();
+            tilemapObject.AddComponent<TilemapRenderer>();
+            tilemapObject.AddComponent<TilemapCollider2D>();
             return scene;
         }
 
@@ -302,6 +313,90 @@ namespace HanRiverRPG.Editor
                 : FindDirectChild(environmentRoot, UserObjectsRootName);
         }
 
+        /// <summary>
+        /// Returns whether a block-map root has the minimum editable Tilemap structure. An empty
+        /// Tilemap is valid: designers must be able to intentionally erase every cell without the
+        /// persistence layer treating that edit as corruption.
+        /// </summary>
+        internal static bool IsBlockMapStructureValid(
+            GameObject blockMapRoot,
+            out string validationError)
+        {
+            validationError = string.Empty;
+            if (blockMapRoot == null)
+            {
+                validationError = "the block-map root is missing";
+                return false;
+            }
+
+            if (blockMapRoot.GetComponent<Grid>() == null)
+            {
+                validationError = "the block-map root has no Grid component";
+                return false;
+            }
+
+            Tilemap[] tilemaps = blockMapRoot.GetComponentsInChildren<Tilemap>(true);
+            if (tilemaps.Length == 0)
+            {
+                validationError = "the block-map root has no child Tilemap";
+                return false;
+            }
+
+            for (int i = 0; i < tilemaps.Length; i++)
+            {
+                Tilemap tilemap = tilemaps[i];
+                if (tilemap == null || tilemap.transform == blockMapRoot.transform)
+                {
+                    continue;
+                }
+
+                if (tilemap.GetComponent<TilemapRenderer>() != null &&
+                    tilemap.GetComponent<TilemapCollider2D>() != null)
+                {
+                    return true;
+                }
+            }
+
+            validationError =
+                "no child Tilemap has both TilemapRenderer and TilemapCollider2D components";
+            return false;
+        }
+
+        /// <summary>
+        /// Restores only the active scene's block-map root. The replacement is instantiated and
+        /// validated before the current root is touched, and the whole replacement is one Undo
+        /// operation when <paramref name="registerUndo"/> is true.
+        /// </summary>
+        internal static bool TryRestoreActiveSceneBlockMap(
+            bool registerUndo,
+            out Transform restoredRoot)
+        {
+            Scene scene = SceneManager.GetActiveScene();
+            Transform environmentRoot = FindEnvironmentRoot(scene);
+            return TryRestoreBlockMapUnder(
+                environmentRoot,
+                null,
+                registerUndo,
+                out restoredRoot);
+        }
+
+        /// <summary>
+        /// Restores only the block-map root below <paramref name="environmentRoot"/>. A damaged
+        /// demo-scene GUID layout automatically falls back to the validated legacy block-map
+        /// prefab; saving the repaired scene then refreshes its GUID-owned backup.
+        /// </summary>
+        internal static bool TryRestoreBlockMapUnder(
+            Transform environmentRoot,
+            bool registerUndo,
+            out Transform restoredRoot)
+        {
+            return TryRestoreBlockMapUnder(
+                environmentRoot,
+                null,
+                registerUndo,
+                out restoredRoot);
+        }
+
         internal static bool SaveUserObjectsPrefab()
         {
             return SaveUserObjectsPrefab(SceneManager.GetActiveScene(), null);
@@ -343,7 +438,8 @@ namespace HanRiverRPG.Editor
                 SaveGeneratedEditablePrefabs(scene, path);
                 // During a first Save As the path is not yet a registered asset and therefore
                 // has no GUID. Let sceneSaved capture it after Unity creates the scene asset.
-                if (!string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(path.Replace('\\', '/'))))
+                if (TryNormalizeProjectScenePath(path, out string normalizedSavingPath) &&
+                    !string.IsNullOrEmpty(AssetDatabase.AssetPathToGUID(normalizedSavingPath)))
                 {
                     CapturedDuringSceneSaving.Add(scene.handle);
                 }
@@ -455,10 +551,219 @@ namespace HanRiverRPG.Editor
                 environmentRoot,
                 BackgroundObjectName,
                 layoutFolder + "/" + BackgroundFileName);
-            RestoreSavedRoot(
+            TryRestoreBlockMapUnder(
                 environmentRoot,
-                BlockMapRootName,
-                layoutFolder + "/" + BlockMapFileName);
+                targetScenePath,
+                false,
+                out _);
+        }
+
+        private static bool TryRestoreBlockMapUnder(
+            Transform environmentRoot,
+            string targetScenePath,
+            bool registerUndo,
+            out Transform restoredRoot)
+        {
+            restoredRoot = environmentRoot == null
+                ? null
+                : FindDirectChild(environmentRoot, BlockMapRootName);
+            if (environmentRoot == null ||
+                !TryPrepareLayout(
+                    environmentRoot.gameObject.scene,
+                    targetScenePath,
+                    out string layoutFolder) ||
+                !TryResolveSceneIdentity(
+                    environmentRoot.gameObject.scene,
+                    targetScenePath,
+                    out string scenePath,
+                    out _))
+            {
+                return false;
+            }
+
+            string sceneLayoutPath = layoutFolder + "/" + BlockMapFileName;
+            if (!TryResolveBlockMapRestoreSource(
+                    scenePath,
+                    sceneLayoutPath,
+                    out GameObject sourcePrefab,
+                    out string sourcePath,
+                    out bool usedLegacyFallback))
+            {
+                return false;
+            }
+
+            Transform replacement = InstantiateValidatedBlockMapReplacement(
+                environmentRoot,
+                restoredRoot,
+                sourcePrefab,
+                sourcePath,
+                registerUndo);
+            if (replacement == null)
+            {
+                return false;
+            }
+
+            restoredRoot = replacement;
+            if (usedLegacyFallback)
+            {
+                Debug.LogWarning(
+                    $"Han River RPG: the scene-owned block-map backup at '{sceneLayoutPath}' was invalid. " +
+                    $"The scene root was safely restored from '{BlockMapPrefabPath}'. " +
+                    "Save the scene to refresh its GUID-owned backup.");
+            }
+
+            return true;
+        }
+
+        private static bool TryResolveBlockMapRestoreSource(
+            string scenePath,
+            string sceneLayoutPath,
+            out GameObject sourcePrefab,
+            out string sourcePath,
+            out bool usedLegacyFallback)
+        {
+            sourcePath = sceneLayoutPath;
+            usedLegacyFallback = false;
+            sourcePrefab = AssetDatabase.LoadAssetAtPath<GameObject>(sceneLayoutPath);
+            if (sourcePrefab != null &&
+                IsBlockMapStructureValid(sourcePrefab, out _))
+            {
+                return true;
+            }
+
+            string sceneLayoutError = sourcePrefab == null
+                ? "the scene-owned prefab is missing"
+                : GetBlockMapValidationError(sourcePrefab);
+            if (string.Equals(scenePath, DemoScenePath, StringComparison.OrdinalIgnoreCase))
+            {
+                GameObject legacyPrefab = AssetDatabase.LoadAssetAtPath<GameObject>(BlockMapPrefabPath);
+                if (legacyPrefab != null &&
+                    IsBlockMapStructureValid(legacyPrefab, out _))
+                {
+                    sourcePrefab = legacyPrefab;
+                    sourcePath = BlockMapPrefabPath;
+                    usedLegacyFallback = true;
+                    return true;
+                }
+
+                string legacyError = legacyPrefab == null
+                    ? "the legacy prefab is missing"
+                    : GetBlockMapValidationError(legacyPrefab);
+                Debug.LogError(
+                    $"Han River RPG: no valid demo block-map restore source is available. " +
+                    $"Scene layout: {sceneLayoutError}; legacy layout: {legacyError}.");
+                sourcePrefab = null;
+                sourcePath = string.Empty;
+                return false;
+            }
+
+            Debug.LogWarning(
+                $"Han River RPG: the block-map root was not restored from '{sceneLayoutPath}' because " +
+                sceneLayoutError + ". The current scene root was kept unchanged.");
+            sourcePrefab = null;
+            sourcePath = string.Empty;
+            return false;
+        }
+
+        private static string GetBlockMapValidationError(GameObject blockMapRoot)
+        {
+            return IsBlockMapStructureValid(blockMapRoot, out string validationError)
+                ? string.Empty
+                : validationError;
+        }
+
+        private static Transform InstantiateValidatedBlockMapReplacement(
+            Transform parent,
+            Transform existing,
+            GameObject prefab,
+            string prefabPath,
+            bool registerUndo)
+        {
+            GameObject restored = null;
+            int undoGroup = -1;
+            bool undoRegistered = false;
+            try
+            {
+                int siblingIndex = existing != null ? existing.GetSiblingIndex() : parent.childCount;
+                Transform activeSelection = Selection.activeTransform;
+                bool replaceSelection = existing != null &&
+                                        activeSelection != null &&
+                                        (activeSelection == existing || activeSelection.IsChildOf(existing));
+
+                restored = PrefabUtility.InstantiatePrefab(
+                    prefab,
+                    parent.gameObject.scene) as GameObject;
+                if (restored == null || restored.scene != parent.gameObject.scene)
+                {
+                    throw new InvalidOperationException("Prefab instantiation returned no scene object.");
+                }
+
+                restored.transform.SetParent(parent, false);
+                restored.name = BlockMapRootName;
+                if (PrefabUtility.IsPartOfPrefabInstance(restored))
+                {
+                    PrefabUtility.UnpackPrefabInstance(
+                        restored,
+                        PrefabUnpackMode.Completely,
+                        InteractionMode.AutomatedAction);
+                }
+
+                if (restored.transform.parent != parent)
+                {
+                    throw new InvalidOperationException("Restored block-map root could not be parented correctly.");
+                }
+
+                if (!IsBlockMapStructureValid(restored, out string validationError))
+                {
+                    throw new InvalidOperationException(
+                        "The instantiated block-map root failed validation: " + validationError + ".");
+                }
+
+                restored.transform.SetSiblingIndex(
+                    Mathf.Clamp(siblingIndex, 0, parent.childCount - 1));
+                if (registerUndo)
+                {
+                    Undo.IncrementCurrentGroup();
+                    undoGroup = Undo.GetCurrentGroup();
+                    Undo.SetCurrentGroupName("Restore map block layout");
+                    Undo.RegisterCreatedObjectUndo(restored, "Restore map block layout");
+                    undoRegistered = true;
+                    if (existing != null)
+                    {
+                        Undo.DestroyObjectImmediate(existing.gameObject);
+                    }
+
+                    Undo.CollapseUndoOperations(undoGroup);
+                }
+                else if (existing != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(existing.gameObject);
+                }
+
+                if (replaceSelection)
+                {
+                    Selection.activeGameObject = restored;
+                }
+
+                EditorSceneManager.MarkSceneDirty(parent.gameObject.scene);
+                return restored.transform;
+            }
+            catch (Exception exception)
+            {
+                if (undoRegistered)
+                {
+                    Undo.RevertAllDownToGroup(undoGroup);
+                }
+                else if (restored != null)
+                {
+                    UnityEngine.Object.DestroyImmediate(restored);
+                }
+
+                Debug.LogError(
+                    $"Han River RPG: could not restore the block-map root from {prefabPath}. " +
+                    exception.Message);
+                return null;
+            }
         }
 
         private static bool SaveUserObjectsPrefab(Scene scene, string scenePathOverride)
@@ -512,10 +817,31 @@ namespace HanRiverRPG.Editor
                 environmentRoot,
                 BackgroundObjectName,
                 layoutFolder + "/" + BackgroundFileName);
-            SaveExistingRoot(
+            SaveBlockMapRoot(
                 environmentRoot,
-                BlockMapRootName,
                 layoutFolder + "/" + BlockMapFileName);
+        }
+
+        private static bool SaveBlockMapRoot(Transform environmentRoot, string prefabPath)
+        {
+            Transform blockMapRoot = FindDirectChild(environmentRoot, BlockMapRootName);
+            if (blockMapRoot == null)
+            {
+                Debug.LogWarning(
+                    $"Han River RPG: '{BlockMapRootName}' is missing. " +
+                    "The previous block-map backup was kept unchanged.");
+                return false;
+            }
+
+            if (!IsBlockMapStructureValid(blockMapRoot.gameObject, out string validationError))
+            {
+                Debug.LogWarning(
+                    $"Han River RPG: '{BlockMapRootName}' was not saved because {validationError}. " +
+                    "The previous block-map backup was kept unchanged.");
+                return false;
+            }
+
+            return SaveExistingRoot(environmentRoot, BlockMapRootName, prefabPath);
         }
 
         private static bool SaveExistingRoot(Transform parent, string childName, string prefabPath)
@@ -645,18 +971,59 @@ namespace HanRiverRPG.Editor
             out string scenePath,
             out string sceneGuid)
         {
-            scenePath = string.IsNullOrWhiteSpace(scenePathOverride)
+            string candidatePath = string.IsNullOrWhiteSpace(scenePathOverride)
                 ? scene.path
                 : scenePathOverride;
-            scenePath = (scenePath ?? string.Empty).Replace('\\', '/');
+            scenePath = string.Empty;
             sceneGuid = string.Empty;
-            if (!scene.IsValid() || !scene.isLoaded || string.IsNullOrEmpty(scenePath))
+            // AssetDatabase APIs accept project-relative asset paths only. A layout window can
+            // survive a project switch with an external Scene reference, so reject it before any
+            // AssetDatabase call instead of letting Unity log an Invalid AssetDatabase path error.
+            if (!scene.IsValid() || !scene.isLoaded ||
+                !TryNormalizeProjectScenePath(candidatePath, out scenePath))
             {
                 return false;
             }
 
             sceneGuid = AssetDatabase.AssetPathToGUID(scenePath);
             return !string.IsNullOrEmpty(sceneGuid);
+        }
+
+        private static bool TryNormalizeProjectScenePath(
+            string candidatePath,
+            out string normalizedPath)
+        {
+            normalizedPath = (candidatePath ?? string.Empty).Trim().Replace('\\', '/');
+            const string assetsPrefix = "Assets/";
+            if (!normalizedPath.StartsWith(assetsPrefix, StringComparison.OrdinalIgnoreCase) ||
+                !normalizedPath.EndsWith(".unity", StringComparison.OrdinalIgnoreCase) ||
+                normalizedPath.IndexOf(':') >= 0)
+            {
+                normalizedPath = string.Empty;
+                return false;
+            }
+
+            string relativePath = normalizedPath.Substring(assetsPrefix.Length);
+            string[] segments = relativePath.Split('/');
+            if (segments.Length == 0)
+            {
+                normalizedPath = string.Empty;
+                return false;
+            }
+
+            for (int i = 0; i < segments.Length; i++)
+            {
+                if (string.IsNullOrWhiteSpace(segments[i]) ||
+                    segments[i] == "." ||
+                    segments[i] == "..")
+                {
+                    normalizedPath = string.Empty;
+                    return false;
+                }
+            }
+
+            normalizedPath = assetsPrefix + string.Join("/", segments);
+            return true;
         }
 
         private static void MigrateLegacyDemoLayout(string scenePath, string layoutFolder)

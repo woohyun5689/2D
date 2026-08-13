@@ -87,11 +87,13 @@ namespace HanRiverRPG.Editor
             public string DisplayName;
             public string ThemeName;
             public string Category;
+            public bool IsSingleLayer;
             public Sprite Far;
             public Sprite Mid;
             public Sprite Near;
 
-            public bool IsComplete => Far != null && Mid != null && Near != null;
+            public bool IsComplete =>
+                Far != null && (IsSingleLayer || (Mid != null && Near != null));
         }
 
         [SerializeField] private MapDefinition mapDefinition;
@@ -118,6 +120,8 @@ namespace HanRiverRPG.Editor
         [SerializeField] private Vector2 canvasCenter;
         [SerializeField] private float canvasOrthographicSize = 8f;
         [SerializeField] private bool canvasViewInitialized;
+        [SerializeField] private bool showBackgroundLayerEditor = true;
+        [SerializeField] private int selectedBackgroundLayerIndex;
 
         private SpriteRenderer backgroundRenderer;
         private Camera sceneCamera;
@@ -133,6 +137,10 @@ namespace HanRiverRPG.Editor
         private GUIStyle catalogTileLabelStyle;
         private GUIStyle catalogTileKindStyle;
         private HanRiverMapCanvasRenderer mapCanvas;
+        private bool canvasDraggingSelection;
+        private Vector3 canvasDragOffset;
+        private int canvasDragUndoGroup = -1;
+        private int canvasDragControlId;
 
         [MenuItem("Tools/Han River RPG/맵 배치 화면 %#m", false, 0)]
         public static void OpenWindow()
@@ -175,6 +183,7 @@ namespace HanRiverRPG.Editor
             EditorSceneManager.activeSceneChangedInEditMode -= OnActiveSceneChanged;
             EditorSceneManager.sceneOpened -= OnSceneOpened;
             placementMode = false;
+            EndCanvasSelectionDrag(false);
             DisposeMapCanvas();
             ReleaseOwnedSceneMapDefinition();
         }
@@ -205,6 +214,7 @@ namespace HanRiverRPG.Editor
         private void HandleSceneContextChanged()
         {
             SetPlacementMode(false);
+            EndCanvasSelectionDrag(false);
             ReleaseOwnedSceneMapDefinition();
             mapDefinition = null;
             ownsSceneMapDefinition = false;
@@ -391,7 +401,7 @@ namespace HanRiverRPG.Editor
                 Renderer[] renderers = environment.GetComponentsInChildren<Renderer>(true);
                 for (int i = 0; i < renderers.Length; i++)
                 {
-                    if (!renderers[i].enabled)
+                    if (!renderers[i].enabled || !renderers[i].gameObject.activeInHierarchy)
                     {
                         continue;
                     }
@@ -421,7 +431,9 @@ namespace HanRiverRPG.Editor
                 bool hasBackgroundBounds = false;
                 for (int i = 0; i < backgroundLayers.Length; i++)
                 {
-                    if (!backgroundLayers[i].enabled || backgroundLayers[i].sprite == null)
+                    if (!backgroundLayers[i].enabled ||
+                        !backgroundLayers[i].gameObject.activeInHierarchy ||
+                        backgroundLayers[i].sprite == null)
                     {
                         continue;
                     }
@@ -467,10 +479,41 @@ namespace HanRiverRPG.Editor
         private void HandleMapCanvasInput(Rect canvasRect)
         {
             Event current = Event.current;
-            if (current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape && placementMode)
+            if (current.type == EventType.KeyDown && current.keyCode == KeyCode.Escape)
             {
-                SetPlacementMode(false);
+                if (placementMode)
+                {
+                    SetPlacementMode(false);
+                    current.Use();
+                    return;
+                }
+
+                if (canvasDraggingSelection)
+                {
+                    EndCanvasSelectionDrag(true);
+                    current.Use();
+                    return;
+                }
+            }
+
+            if (current.type == EventType.KeyDown &&
+                canvasRect.Contains(current.mousePosition) &&
+                GUIUtility.keyboardControl == 0 &&
+                (current.keyCode == KeyCode.Delete || current.keyCode == KeyCode.Backspace) &&
+                TryDeleteSelectedPlacedObject())
+            {
                 current.Use();
+                Repaint();
+                return;
+            }
+
+            if (canvasDraggingSelection &&
+                (current.rawType == EventType.MouseUp ||
+                 (current.type == EventType.MouseUp && current.button == 0)))
+            {
+                EndCanvasSelectionDrag(true);
+                current.Use();
+                Repaint();
                 return;
             }
 
@@ -512,6 +555,26 @@ namespace HanRiverRPG.Editor
                 return;
             }
 
+            if (current.type == EventType.MouseDown && current.button == 1 && canvasDraggingSelection)
+            {
+                EndCanvasSelectionDrag(true);
+                current.Use();
+                return;
+            }
+
+            if (canvasDraggingSelection &&
+                current.type == EventType.MouseDrag &&
+                current.button == 0 &&
+                !current.alt)
+            {
+                mapCanvas.SetView(canvasCenter, canvasOrthographicSize);
+                Vector3 world = mapCanvas.GUIToWorld(current.mousePosition, placementZ);
+                DragCanvasSelection(world);
+                current.Use();
+                Repaint();
+                return;
+            }
+
             if (current.type == EventType.MouseDown && current.button == 0 && !current.alt)
             {
                 mapCanvas.SetView(canvasCenter, canvasOrthographicSize);
@@ -522,7 +585,11 @@ namespace HanRiverRPG.Editor
                 }
                 else
                 {
-                    SelectPlacedObjectAt(world);
+                    GameObject selected = SelectPlacedObjectAt(world);
+                    if (selected != null && IsCanvasDraggable(selected))
+                    {
+                        BeginCanvasSelectionDrag(selected, world);
+                    }
                 }
 
                 current.Use();
@@ -530,46 +597,221 @@ namespace HanRiverRPG.Editor
             }
         }
 
-        private void SelectPlacedObjectAt(Vector3 worldPosition)
+        private GameObject SelectPlacedObjectAt(Vector3 worldPosition)
         {
             Transform root = MapContentPersistence.FindUserObjectsRoot(SceneManager.GetActiveScene());
-            if (root == null)
+            if (root != null)
+            {
+                Collider2D[] hits = Physics2D.OverlapPointAll(worldPosition);
+                for (int i = hits.Length - 1; i >= 0; i--)
+                {
+                    if (hits[i] != null && hits[i].transform.IsChildOf(root))
+                    {
+                        GameObject topLevel = GetTopLevelPlacedObject(hits[i].transform, root);
+                        Selection.activeGameObject = topLevel;
+                        return topLevel;
+                    }
+                }
+
+                SpriteRenderer[] renderers = root.GetComponentsInChildren<SpriteRenderer>(true);
+                SpriteRenderer best = null;
+                int bestOrder = int.MinValue;
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    if (renderers[i].enabled &&
+                        renderers[i].gameObject.activeInHierarchy &&
+                        renderers[i].sprite != null &&
+                        ContainsPointXY(renderers[i].bounds, worldPosition) &&
+                        renderers[i].sortingOrder >= bestOrder)
+                    {
+                        best = renderers[i];
+                        bestOrder = renderers[i].sortingOrder;
+                    }
+                }
+
+                if (best != null)
+                {
+                    GameObject topLevel = GetTopLevelPlacedObject(best.transform, root);
+                    Selection.activeGameObject = topLevel;
+                    return topLevel;
+                }
+            }
+
+            MapBackgroundVariant2D active = GetActiveBackgroundVariant();
+            if (active != null)
+            {
+                List<SpriteRenderer> layers = MapBackgroundVariantEditorService.GetRenderers(active);
+                SpriteRenderer bestLayer = null;
+                int bestLayerOrder = int.MinValue;
+                for (int i = 0; i < layers.Count; i++)
+                {
+                    SpriteRenderer layer = layers[i];
+                    if (layer != null &&
+                        layer.enabled &&
+                        layer.gameObject.activeInHierarchy &&
+                        layer.sprite != null &&
+                        ContainsPointXY(layer.bounds, worldPosition) &&
+                        layer.sortingOrder >= bestLayerOrder)
+                    {
+                        bestLayer = layer;
+                        bestLayerOrder = layer.sortingOrder;
+                    }
+                }
+
+                if (bestLayer != null)
+                {
+                    Selection.activeGameObject = bestLayer.gameObject;
+                    return bestLayer.gameObject;
+                }
+            }
+
+            Selection.activeGameObject = null;
+            return null;
+        }
+
+        private static bool ContainsPointXY(Bounds bounds, Vector3 point)
+        {
+            return point.x >= bounds.min.x &&
+                   point.x <= bounds.max.x &&
+                   point.y >= bounds.min.y &&
+                   point.y <= bounds.max.y;
+        }
+
+        private static GameObject GetTopLevelPlacedObject(Transform hit, Transform root)
+        {
+            if (hit == null || root == null)
+            {
+                return null;
+            }
+
+            Transform current = hit;
+            while (current.parent != null && current.parent != root)
+            {
+                current = current.parent;
+            }
+
+            return current.parent == root ? current.gameObject : null;
+        }
+
+        private bool TryDeleteSelectedPlacedObject()
+        {
+            Transform root = MapContentPersistence.FindUserObjectsRoot(SceneManager.GetActiveScene());
+            GameObject selected = Selection.activeGameObject;
+            GameObject topLevel = root != null && selected != null
+                ? GetTopLevelPlacedObject(selected.transform, root)
+                : null;
+            if (topLevel == null)
+            {
+                return false;
+            }
+
+            Scene scene = topLevel.scene;
+            string deletedName = topLevel.name;
+            Undo.DestroyObjectImmediate(topLevel);
+            MarkSceneDirty(scene);
+            SetStatus($"'{deletedName}' 오브젝트를 삭제했습니다.", MessageType.Info);
+            return true;
+        }
+
+        private bool IsCanvasDraggable(GameObject target)
+        {
+            if (target == null)
+            {
+                return false;
+            }
+
+            Transform userRoot = MapContentPersistence.FindUserObjectsRoot(SceneManager.GetActiveScene());
+            if (userRoot != null && target.transform.parent == userRoot)
+            {
+                return true;
+            }
+
+            return TryGetBackgroundLayer(target, out _, out _);
+        }
+
+        private void BeginCanvasSelectionDrag(GameObject target, Vector3 mouseWorld)
+        {
+            if (target == null || canvasDraggingSelection)
             {
                 return;
             }
 
-            Collider2D[] hits = Physics2D.OverlapPointAll(worldPosition);
-            for (int i = hits.Length - 1; i >= 0; i--)
+            Undo.IncrementCurrentGroup();
+            canvasDragUndoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Move Map Object In Canvas");
+            Undo.RecordObject(target.transform, "Move Map Object In Canvas");
+            canvasDragOffset = target.transform.position - mouseWorld;
+            canvasDraggingSelection = true;
+            canvasDragControlId = GUIUtility.GetControlID(FocusType.Passive);
+            GUIUtility.hotControl = canvasDragControlId;
+        }
+
+        private void DragCanvasSelection(Vector3 mouseWorld)
+        {
+            GameObject selected = Selection.activeGameObject;
+            if (!IsCanvasDraggable(selected))
             {
-                if (hits[i] != null && hits[i].transform.IsChildOf(root))
+                EndCanvasSelectionDrag(true);
+                return;
+            }
+
+            Vector3 position = mouseWorld + canvasDragOffset;
+            if (!TryGetBackgroundLayer(selected, out _, out SpriteRenderer backgroundLayer))
+            {
+                position = SnapPosition(position);
+            }
+            else
+            {
+                position.z = selected.transform.position.z;
+            }
+
+            selected.transform.position = position;
+            if (backgroundLayer != null)
+            {
+                ParallaxLayer2D motion = backgroundLayer.GetComponent<ParallaxLayer2D>();
+                if (motion != null)
                 {
-                    Selection.activeGameObject = hits[i].gameObject;
-                    return;
+                    motion.CaptureOrigin();
                 }
             }
 
-            SpriteRenderer[] renderers = root.GetComponentsInChildren<SpriteRenderer>(true);
-            SpriteRenderer best = null;
-            int bestOrder = int.MinValue;
-            for (int i = 0; i < renderers.Length; i++)
+            RecordPrefabInstanceOverrides(selected);
+            MarkSceneDirty(selected.scene);
+            SceneView.RepaintAll();
+        }
+
+        private void EndCanvasSelectionDrag(bool collapseUndo)
+        {
+            if (!canvasDraggingSelection)
             {
-                if (renderers[i].sprite != null && renderers[i].bounds.Contains(worldPosition) &&
-                    renderers[i].sortingOrder >= bestOrder)
-                {
-                    best = renderers[i];
-                    bestOrder = renderers[i].sortingOrder;
-                }
+                return;
             }
 
-            Selection.activeGameObject = best != null ? best.gameObject : null;
+            canvasDraggingSelection = false;
+            if (GUIUtility.hotControl == canvasDragControlId)
+            {
+                GUIUtility.hotControl = 0;
+            }
+
+            canvasDragControlId = 0;
+            if (collapseUndo && canvasDragUndoGroup >= 0)
+            {
+                Undo.CollapseUndoOperations(canvasDragUndoGroup);
+            }
+
+            canvasDragUndoGroup = -1;
         }
 
         private void DrawCanvasOverlay(Rect canvasRect)
         {
             string mode = placementMode
                 ? "배치 모드 · 왼쪽 클릭으로 설치 · 우클릭/Esc 종료"
-                : "보기/선택 모드 · 오브젝트 클릭으로 선택";
-            Rect labelRect = new Rect(canvasRect.x + 8f, canvasRect.y + 8f, 330f, 22f);
+                : "선택·수정 모드 · 클릭 선택 · 드래그 이동 · Delete 삭제";
+            Rect labelRect = new Rect(
+                canvasRect.x + 8f,
+                canvasRect.y + 8f,
+                Mathf.Min(430f, canvasRect.width - 16f),
+                22f);
             Color previous = GUI.color;
             GUI.color = new Color(0f, 0f, 0f, 0.72f);
             GUI.DrawTexture(labelRect, EditorGUIUtility.whiteTexture);
@@ -592,6 +834,72 @@ namespace HanRiverRPG.Editor
                     GUI.color = oldColor;
                 }
             }
+
+            DrawCanvasSelectionOutline(canvasRect);
+        }
+
+        private void DrawCanvasSelectionOutline(Rect canvasRect)
+        {
+            GameObject selected = Selection.activeGameObject;
+            if (selected == null || !IsCanvasDraggable(selected))
+            {
+                return;
+            }
+
+            Renderer[] renderers = selected.GetComponentsInChildren<Renderer>(true);
+            Bounds bounds = default;
+            bool hasBounds = false;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (!renderers[i].enabled)
+                {
+                    continue;
+                }
+
+                if (!hasBounds)
+                {
+                    bounds = renderers[i].bounds;
+                    hasBounds = true;
+                }
+                else
+                {
+                    bounds.Encapsulate(renderers[i].bounds);
+                }
+            }
+
+            if (!hasBounds)
+            {
+                return;
+            }
+
+            Vector2 topLeft = CanvasWorldToGUI(
+                canvasRect,
+                new Vector3(bounds.min.x, bounds.max.y, bounds.center.z));
+            Vector2 bottomRight = CanvasWorldToGUI(
+                canvasRect,
+                new Vector3(bounds.max.x, bounds.min.y, bounds.center.z));
+            Rect outline = Rect.MinMaxRect(
+                Mathf.Min(topLeft.x, bottomRight.x),
+                Mathf.Min(topLeft.y, bottomRight.y),
+                Mathf.Max(topLeft.x, bottomRight.x),
+                Mathf.Max(topLeft.y, bottomRight.y));
+            outline = Rect.MinMaxRect(
+                Mathf.Max(canvasRect.xMin, outline.xMin),
+                Mathf.Max(canvasRect.yMin, outline.yMin),
+                Mathf.Min(canvasRect.xMax, outline.xMax),
+                Mathf.Min(canvasRect.yMax, outline.yMax));
+            if (outline.width <= 1f || outline.height <= 1f)
+            {
+                return;
+            }
+
+            Color color = TryGetBackgroundLayer(selected, out _, out _)
+                ? new Color(0.35f, 0.75f, 1f, 0.95f)
+                : new Color(0.25f, 1f, 0.65f, 0.95f);
+            EditorGUI.DrawRect(new Rect(outline.xMin, outline.yMin, outline.width, 2f), color);
+            EditorGUI.DrawRect(new Rect(outline.xMin, outline.yMax - 2f, outline.width, 2f), color);
+            EditorGUI.DrawRect(new Rect(outline.xMin, outline.yMin, 2f, outline.height), color);
+            EditorGUI.DrawRect(new Rect(outline.xMax - 2f, outline.yMin, 2f, outline.height), color);
         }
 
         private Vector2 CanvasWorldToGUI(Rect canvasRect, Vector3 world)
@@ -688,10 +996,15 @@ namespace HanRiverRPG.Editor
         {
             Transform root = MapContentPersistence.FindUserObjectsRoot();
             GameObject selected = Selection.activeGameObject;
-            return root != null &&
-                   selected != null &&
-                   selected.transform != root &&
-                   selected.transform.IsChildOf(root);
+            if (root != null &&
+                selected != null &&
+                selected.transform != root &&
+                selected.transform.IsChildOf(root))
+            {
+                return true;
+            }
+
+            return TryGetBackgroundLayer(selected, out _, out _);
         }
 
         private void DrawHeader()
@@ -813,10 +1126,10 @@ namespace HanRiverRPG.Editor
         {
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
             {
-                GUILayout.Label("1. 3-레이어 패럴랙스 배경", EditorStyles.boldLabel);
+                GUILayout.Label("1. 배경 프리셋 · 패럴랙스 편집", EditorStyles.boldLabel);
                 EditorGUILayout.HelpBox(
-                    "Far / Mid / Near 이미지가 같은 이름으로 끝나는 폴더를 자동으로 한 세트로 묶습니다. " +
-                    "적용하면 세 레이어가 실제 카메라 이동 속도에 따라 서로 다르게 움직입니다.",
+                    "만들어 둔 모든 배경을 씬 안에 프리셋으로 준비하고 한 개만 표시합니다. " +
+                    "배경을 바꿨다가 돌아와도 레이어별 위치·크기·색·속도 수정값이 유지됩니다.",
                     MessageType.None);
 
                 int categoryIndex = GetCategoryIndex(parallaxCategories, selectedParallaxCategory);
@@ -844,7 +1157,7 @@ namespace HanRiverRPG.Editor
 
                     visibleSets.Add(candidate);
                     visibleLabels.Add(candidate.IsComplete
-                        ? candidate.DisplayName
+                        ? candidate.DisplayName + (candidate.IsSingleLayer ? " · 단일" : " · 3장")
                         : candidate.DisplayName + " (레이어 누락)");
                 }
 
@@ -879,8 +1192,11 @@ namespace HanRiverRPG.Editor
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     DrawSpritePreviewCard(selectedSet.Far, "Far", 88f);
-                    DrawSpritePreviewCard(selectedSet.Mid, "Mid", 88f);
-                    DrawSpritePreviewCard(selectedSet.Near, "Near", 88f);
+                    if (!selectedSet.IsSingleLayer)
+                    {
+                        DrawSpritePreviewCard(selectedSet.Mid, "Mid", 88f);
+                        DrawSpritePreviewCard(selectedSet.Near, "Near", 88f);
+                    }
                 }
 
                 if (!selectedSet.IsComplete)
@@ -896,33 +1212,296 @@ namespace HanRiverRPG.Editor
                                mapDefinition == null ||
                                sceneCamera == null))
                     {
-                        if (GUILayout.Button("선택한 3-레이어 배경 적용", GUILayout.Height(32f)))
+                        if (GUILayout.Button("선택 배경 활성화", GUILayout.Height(32f)))
                         {
                             ApplyParallaxSet(selectedSet);
                         }
                     }
 
-                    if (GUILayout.Button("세트 목록 새로고침", GUILayout.Height(32f)))
+                    if (GUILayout.Button("모든 배경 씬에 준비", GUILayout.Height(32f)))
                     {
-                        RefreshAssetCatalogs(true);
+                        EnsureAllBackgroundVariants(true);
                     }
                 }
 
-                if (HasParallaxLayers())
+                using (new EditorGUILayout.HorizontalScope())
                 {
-                    using (new EditorGUILayout.HorizontalScope())
+                    if (GUILayout.Button("목록 새로고침"))
                     {
-                        if (GUILayout.Button("3개 레이어 카메라에 맞춤"))
+                        RefreshAssetCatalogs(true);
+                    }
+
+                    using (new EditorGUI.DisabledScope(GetActiveBackgroundVariant() == null))
+                    {
+                        if (GUILayout.Button("활성 배경 전체 맞춤"))
                         {
                             FitBackgroundToCamera();
                         }
-
-                        if (GUILayout.Button("패럴랙스 배경 선택"))
-                        {
-                            Selection.activeGameObject = backgroundRenderer.gameObject;
-                            FrameSelection();
-                        }
                     }
+                }
+
+                DrawActiveBackgroundVariantEditor();
+            }
+        }
+
+        private void EnsureAllBackgroundVariants(bool showStatus)
+        {
+            if (backgroundRenderer == null || sceneCamera == null)
+            {
+                if (showStatus)
+                {
+                    SetStatus("이 씬의 배경 루트와 Camera를 먼저 준비하세요.", MessageType.Warning);
+                }
+
+                return;
+            }
+
+            Undo.IncrementCurrentGroup();
+            int undoGroup = Undo.GetCurrentGroup();
+            Undo.SetCurrentGroupName("Prepare All Map Backgrounds");
+            List<MapBackgroundVariant2D> variants =
+                MapBackgroundVariantEditorService.EnsureAllVariants(backgroundRenderer, sceneCamera, true);
+            MapBackgroundVariant2D active =
+                MapBackgroundVariantEditorService.FindActiveVariant(backgroundRenderer);
+            if (active != null)
+            {
+                MapBackgroundVariantEditorService.ActivateVariant(backgroundRenderer, active, true);
+                SyncActiveVariantToMapData(active);
+            }
+
+            Undo.CollapseUndoOperations(undoGroup);
+            MarkSceneDirty(backgroundRenderer.gameObject.scene);
+            SceneView.RepaintAll();
+            Repaint();
+            if (showStatus)
+            {
+                SetStatus(
+                    $"배경 {variants.Count}개를 씬에 준비했습니다. 한 개만 표시되며 각 수정값은 따로 유지됩니다.",
+                    variants.Count >= 12 ? MessageType.Info : MessageType.Warning);
+            }
+        }
+
+        private MapBackgroundVariant2D GetActiveBackgroundVariant()
+        {
+            return backgroundRenderer == null
+                ? null
+                : MapBackgroundVariantEditorService.FindActiveVariant(backgroundRenderer);
+        }
+
+        private void DrawActiveBackgroundVariantEditor()
+        {
+            if (backgroundRenderer == null)
+            {
+                return;
+            }
+
+            List<MapBackgroundVariant2D> variants =
+                MapBackgroundVariantEditorService.FindVariants(backgroundRenderer);
+            if (variants.Count == 0)
+            {
+                EditorGUILayout.HelpBox(
+                    "'모든 배경 씬에 준비'를 누르면 현재 배경을 보존한 채 전체 프리셋을 만듭니다.",
+                    MessageType.Info);
+                return;
+            }
+
+            MapBackgroundVariant2D active = GetActiveBackgroundVariant();
+            if (active == null)
+            {
+                EditorGUILayout.HelpBox("활성 배경 프리셋이 없습니다.", MessageType.Warning);
+                return;
+            }
+
+            showBackgroundLayerEditor = EditorGUILayout.Foldout(
+                showBackgroundLayerEditor,
+                $"활성 배경 수정 · {active.DisplayName} ({variants.Count}개 준비됨)",
+                true);
+            if (!showBackgroundLayerEditor)
+            {
+                return;
+            }
+
+            List<SpriteRenderer> renderers = MapBackgroundVariantEditorService.GetRenderers(active);
+            if (renderers.Count == 0)
+            {
+                EditorGUILayout.HelpBox("활성 배경에 편집할 Renderer가 없습니다.", MessageType.Warning);
+                return;
+            }
+
+            selectedBackgroundLayerIndex = Mathf.Clamp(
+                selectedBackgroundLayerIndex,
+                0,
+                renderers.Count - 1);
+            string[] labels = active.IsSingleLayer
+                ? new[] { "Single" }
+                : new[] { "Far", "Mid", "Near" };
+            selectedBackgroundLayerIndex = GUILayout.Toolbar(
+                selectedBackgroundLayerIndex,
+                labels,
+                GUILayout.Height(24f));
+
+            SpriteRenderer renderer = renderers[selectedBackgroundLayerIndex];
+            if (renderer != null)
+            {
+                DrawBackgroundLayerEditor(active, renderer, labels[selectedBackgroundLayerIndex]);
+            }
+        }
+
+        private void DrawBackgroundLayerEditor(
+            MapBackgroundVariant2D variant,
+            SpriteRenderer renderer,
+            string layerLabel)
+        {
+            Transform layerTransform = renderer.transform;
+            ParallaxLayer2D motion = renderer.GetComponent<ParallaxLayer2D>();
+            DrawAssetPreview(renderer.sprite, 82f);
+
+            EditorGUI.BeginChangeCheck();
+            Sprite sprite = (Sprite)EditorGUILayout.ObjectField("Sprite", renderer.sprite, typeof(Sprite), false);
+            bool layerEnabled = EditorGUILayout.Toggle("표시", renderer.enabled);
+            Color tint = EditorGUILayout.ColorField("색상", renderer.color);
+            Vector3 position = EditorGUILayout.Vector3Field("위치", layerTransform.position);
+            float rotation = EditorGUILayout.FloatField("회전 Z", layerTransform.eulerAngles.z);
+            Vector3 scale = EditorGUILayout.Vector3Field("크기", layerTransform.localScale);
+            int sortingOrder = EditorGUILayout.IntField("정렬 순서", renderer.sortingOrder);
+            float horizontalFactor = motion != null
+                ? EditorGUILayout.Slider("가로 패럴랙스", motion.HorizontalFactor, 0f, 1f)
+                : 0f;
+            float verticalFactor = motion != null
+                ? EditorGUILayout.Slider("세로 패럴랙스", motion.VerticalFactor, 0f, 1f)
+                : 0f;
+            if (EditorGUI.EndChangeCheck())
+            {
+                Undo.RecordObjects(
+                    motion != null
+                        ? new Object[] { renderer, layerTransform, motion }
+                        : new Object[] { renderer, layerTransform },
+                    "Edit Background Layer");
+                renderer.sprite = sprite;
+                renderer.enabled = layerEnabled;
+                renderer.color = tint;
+                layerTransform.position = position;
+                layerTransform.rotation = Quaternion.Euler(0f, 0f, rotation);
+                layerTransform.localScale = scale;
+                renderer.sortingOrder = sortingOrder;
+                if (motion != null)
+                {
+                    motion.Configure(
+                        sceneCamera != null ? sceneCamera.transform : null,
+                        horizontalFactor,
+                        verticalFactor);
+                }
+
+                SyncActiveVariantToMapData(variant);
+                RecordPrefabInstanceOverrides(renderer.gameObject);
+                MarkSceneDirty(renderer.gameObject.scene);
+                SceneView.RepaintAll();
+            }
+
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                if (GUILayout.Button("이 레이어 선택"))
+                {
+                    Selection.activeGameObject = renderer.gameObject;
+                    FrameSelection();
+                }
+
+                if (GUILayout.Button("카메라에 맞춤"))
+                {
+                    FitRendererToCamera(renderer, true);
+                    if (motion != null)
+                    {
+                        motion.CaptureOrigin();
+                    }
+
+                    MarkSceneDirty(renderer.gameObject.scene);
+                }
+
+                if (GUILayout.Button("레이어 기본값"))
+                {
+                    ResetBackgroundLayer(renderer, layerLabel);
+                    SyncActiveVariantToMapData(variant);
+                }
+            }
+        }
+
+        private void ResetBackgroundLayer(SpriteRenderer renderer, string layerLabel)
+        {
+            if (renderer == null)
+            {
+                return;
+            }
+
+            ParallaxLayer2D motion = renderer.GetComponent<ParallaxLayer2D>();
+            Transform target = renderer.transform;
+            Undo.RecordObjects(
+                motion != null
+                    ? new Object[] { renderer, target, motion }
+                    : new Object[] { renderer, target },
+                "Reset Background Layer");
+
+            float z = string.Equals(layerLabel, "Far", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(layerLabel, "Single", StringComparison.OrdinalIgnoreCase)
+                ? 2f
+                : string.Equals(layerLabel, "Mid", StringComparison.OrdinalIgnoreCase) ? 1f : 0f;
+            int order = z >= 2f ? -100 : z >= 1f ? -90 : -80;
+            float horizontal = z >= 2f ? 0.05f : z >= 1f ? 0.18f : 0.35f;
+            float vertical = z >= 2f ? 0.02f : z >= 1f ? 0.06f : 0.12f;
+            Vector3 cameraPosition = sceneCamera != null ? sceneCamera.transform.position : Vector3.zero;
+            target.position = new Vector3(cameraPosition.x, cameraPosition.y, z);
+            target.rotation = Quaternion.identity;
+            target.localScale = Vector3.one;
+            renderer.color = Color.white;
+            renderer.enabled = true;
+            renderer.sortingOrder = order;
+            FitRendererToCamera(renderer, false);
+            if (motion != null)
+            {
+                motion.Configure(sceneCamera != null ? sceneCamera.transform : null, horizontal, vertical);
+            }
+
+            RecordPrefabInstanceOverrides(renderer.gameObject);
+            MarkSceneDirty(renderer.gameObject.scene);
+            SceneView.RepaintAll();
+        }
+
+        private void SyncActiveVariantToMapData(MapBackgroundVariant2D variant)
+        {
+            if (variant == null || variant.Far == null || variant.Far.sprite == null)
+            {
+                return;
+            }
+
+            Sprite far = variant.Far.sprite;
+            backgroundSprite = far;
+            if (backgroundRenderer != null)
+            {
+                Undo.RecordObject(backgroundRenderer, "Synchronize Active Background");
+                backgroundRenderer.sprite = far;
+                backgroundRenderer.enabled = false;
+                backgroundRenderer.sortingOrder = -100;
+                EditorUtility.SetDirty(backgroundRenderer);
+            }
+
+            if (mapDefinition != null)
+            {
+                if (!ownsSceneMapDefinition)
+                {
+                    Undo.RecordObject(mapDefinition, "Synchronize Map Background Data");
+                }
+
+                if (variant.IsSingleLayer)
+                {
+                    SetMapBackgroundData(far, far);
+                }
+                else if (variant.Mid != null && variant.Near != null)
+                {
+                    SetMapBackgroundData(far, far, variant.Mid.sprite, variant.Near.sprite);
+                }
+
+                if (!ownsSceneMapDefinition)
+                {
+                    EditorUtility.SetDirty(mapDefinition);
                 }
             }
         }
@@ -1148,6 +1727,46 @@ namespace HanRiverRPG.Editor
                         }
                     }
                 }
+
+            }
+        }
+
+        private void RestoreDamagedBlockMap()
+        {
+            try
+            {
+                GameObject currentRoot = FindSceneObject(MapContentPersistence.BlockMapRootName);
+                if (currentRoot != null &&
+                    MapContentPersistence.IsBlockMapStructureValid(currentRoot, out _))
+                {
+                    Tilemap currentTilemap = currentRoot.GetComponentInChildren<Tilemap>(true);
+                    Selection.activeGameObject = currentTilemap != null
+                        ? currentTilemap.gameObject
+                        : currentRoot;
+                    FrameSelection();
+                    SetStatus("현재 길 Tilemap 구조는 정상입니다. 기존 배치를 그대로 유지했습니다.", MessageType.Info);
+                    return;
+                }
+
+                if (!MapContentPersistence.TryRestoreActiveSceneBlockMap(true, out Transform restoredRoot) ||
+                    restoredRoot == null)
+                {
+                    SetStatus("유효한 길 백업을 찾지 못해 기존 오브젝트를 변경하지 않았습니다.", MessageType.Error);
+                    return;
+                }
+
+                RefreshReferences(false);
+                Tilemap restoredTilemap = restoredRoot.GetComponentInChildren<Tilemap>(true);
+                Selection.activeGameObject = restoredTilemap != null
+                    ? restoredTilemap.gameObject
+                    : restoredRoot.gameObject;
+                FrameSelection();
+                SetStatus("손상된 길을 검증된 백업에서 복구했습니다. 저장하면 씬 전용 백업도 갱신됩니다.", MessageType.Info);
+            }
+            catch (Exception exception)
+            {
+                Debug.LogException(exception);
+                SetStatus("길 복구 실패: " + exception.Message, MessageType.Error);
             }
         }
 
@@ -1237,7 +1856,9 @@ namespace HanRiverRPG.Editor
                     }
                 }
 
-                if (backgroundRenderer != null && !HasParallaxLayers())
+                if (backgroundRenderer != null &&
+                    backgroundRenderer.enabled &&
+                    GetActiveBackgroundVariant() == null)
                 {
                     EditorGUI.BeginChangeCheck();
                     Color tint = EditorGUILayout.ColorField("배경 색상", backgroundRenderer.color);
@@ -1254,6 +1875,7 @@ namespace HanRiverRPG.Editor
                         EditorSceneManager.MarkSceneDirty(backgroundRenderer.gameObject.scene);
                     }
                 }
+
             }
         }
 
@@ -1337,13 +1959,55 @@ namespace HanRiverRPG.Editor
             }
         }
 
+        private bool TryGetBackgroundLayer(
+            GameObject target,
+            out MapBackgroundVariant2D variant,
+            out SpriteRenderer renderer)
+        {
+            variant = null;
+            renderer = null;
+            if (target == null || backgroundRenderer == null)
+            {
+                return false;
+            }
+
+            variant = target.GetComponentInParent<MapBackgroundVariant2D>();
+            renderer = target.GetComponent<SpriteRenderer>();
+            return variant != null &&
+                   renderer != null &&
+                   variant.gameObject.activeInHierarchy &&
+                   variant.transform.IsChildOf(backgroundRenderer.transform);
+        }
+
         private void DrawSelectedObjectSection()
         {
-            Transform root = MapContentPersistence.FindUserObjectsRoot();
             GameObject selected = Selection.activeGameObject;
+            if (TryGetBackgroundLayer(selected, out MapBackgroundVariant2D selectedVariant, out SpriteRenderer layer))
+            {
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
+                {
+                    string label = layer == selectedVariant.Far
+                        ? (selectedVariant.IsSingleLayer ? "Single" : "Far")
+                        : layer == selectedVariant.Mid ? "Mid" : "Near";
+                    GUILayout.Label("선택한 배경 레이어 수정", EditorStyles.boldLabel);
+                    EditorGUILayout.LabelField("배경", selectedVariant.DisplayName);
+                    DrawBackgroundLayerEditor(selectedVariant, layer, label);
+                }
+
+                return;
+            }
+
+            Transform root = MapContentPersistence.FindUserObjectsRoot();
             if (root == null || selected == null || selected.transform == root || !selected.transform.IsChildOf(root))
             {
                 return;
+            }
+
+            GameObject topLevel = GetTopLevelPlacedObject(selected.transform, root);
+            if (topLevel != null && topLevel != selected)
+            {
+                selected = topLevel;
+                Selection.activeGameObject = selected;
             }
 
             using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
@@ -1358,17 +2022,42 @@ namespace HanRiverRPG.Editor
                 float rotation = EditorGUILayout.FloatField("회전 Z", selectedTransform.eulerAngles.z);
                 Vector3 scale = EditorGUILayout.Vector3Field("크기", selectedTransform.localScale);
                 int order = EditorGUILayout.IntField("정렬 순서", GetSortingOrder(selected));
+                SpriteRenderer primaryRenderer = selected.GetComponent<SpriteRenderer>();
+                if (primaryRenderer == null)
+                {
+                    primaryRenderer = selected.GetComponentInChildren<SpriteRenderer>(true);
+                }
+
+                Sprite editedSprite = primaryRenderer != null
+                    ? (Sprite)EditorGUILayout.ObjectField("Sprite", primaryRenderer.sprite, typeof(Sprite), false)
+                    : null;
+                Color tint = primaryRenderer != null
+                    ? EditorGUILayout.ColorField("색상", primaryRenderer.color)
+                    : Color.white;
+                bool flipX = primaryRenderer != null && EditorGUILayout.Toggle("좌우 반전", primaryRenderer.flipX);
                 if (EditorGUI.EndChangeCheck())
                 {
                     Undo.RecordObject(selected, "Edit Placed Object");
                     Undo.RecordObject(selectedTransform, "Edit Placed Object Transform");
+                    if (primaryRenderer != null)
+                    {
+                        Undo.RecordObject(primaryRenderer, "Edit Placed Object Sprite");
+                    }
+
                     selected.name = newName;
                     selectedTransform.position = position;
                     selectedTransform.rotation = Quaternion.Euler(0f, 0f, rotation);
                     selectedTransform.localScale = scale;
                     SetSortingOrder(selected, order);
+                    if (primaryRenderer != null)
+                    {
+                        primaryRenderer.sprite = editedSprite;
+                        primaryRenderer.color = tint;
+                        primaryRenderer.flipX = flipX;
+                        RecordPrefabInstanceOverrides(primaryRenderer.gameObject);
+                    }
+
                     RecordPrefabInstanceOverrides(selected);
-                    MarkSceneDirty(selected.scene);
                     MarkSceneDirty(selected.scene);
                 }
 
@@ -1385,7 +2074,6 @@ namespace HanRiverRPG.Editor
                         {
                             Undo.AddComponent<BoxCollider2D>(selected);
                             MarkSceneDirty(selected.scene);
-                            MarkSceneDirty(selected.scene);
                         }
                     }
                     else if (GUILayout.Button("충돌 제거"))
@@ -1397,13 +2085,13 @@ namespace HanRiverRPG.Editor
                         }
 
                         MarkSceneDirty(selected.scene);
-                        MarkSceneDirty(selected.scene);
                     }
 
                     if (GUILayout.Button("선택 삭제"))
                     {
+                        Scene selectedScene = selected.scene;
                         Undo.DestroyObjectImmediate(selected);
-                        MarkSceneDirty(selected.scene);
+                        MarkSceneDirty(selectedScene);
                         SetStatus("선택한 배치 오브젝트를 삭제했습니다.", MessageType.Info);
                     }
                 }
@@ -1495,6 +2183,11 @@ namespace HanRiverRPG.Editor
                             SetStatus("검증 실패: " + exception.Message, MessageType.Error);
                         }
                     }
+                }
+
+                if (GUILayout.Button("손상된 길 안전 복구", GUILayout.Height(28f)))
+                {
+                    RestoreDamagedBlockMap();
                 }
             }
         }
@@ -1636,6 +2329,22 @@ namespace HanRiverRPG.Editor
                 {
                     set.Near = sprite;
                 }
+            }
+
+            const string koreanSpringPath = EnvironmentArtFolder + "/KoreanSpringTown.png";
+            Sprite koreanSpring = AssetDatabase.LoadAssetAtPath<Sprite>(koreanSpringPath);
+            if (koreanSpring != null)
+            {
+                const string singleKey = EnvironmentArtFolder + "/KoreanSpringTown";
+                setsByKey[singleKey] = new ParallaxBackgroundSet
+                {
+                    Key = singleKey,
+                    DisplayName = "Korean Spring Town",
+                    ThemeName = "KoreanSpringTown",
+                    Category = "단일 배경",
+                    IsSingleLayer = true,
+                    Far = koreanSpring
+                };
             }
 
             foreach (ParallaxBackgroundSet set in setsByKey.Values)
@@ -1793,7 +2502,9 @@ namespace HanRiverRPG.Editor
             {
                 if (parallaxSets[i].Key == selectedParallaxSetKey)
                 {
-                    return parallaxSets[i].ThemeName;
+                    return parallaxSets[i].IsSingleLayer
+                        ? string.Empty
+                        : parallaxSets[i].ThemeName;
                 }
             }
 
@@ -1802,21 +2513,41 @@ namespace HanRiverRPG.Editor
 
         private string GetAppliedParallaxThemeName()
         {
-            if (backgroundRenderer == null || !HasParallaxLayers())
+            if (backgroundRenderer == null)
             {
                 return string.Empty;
+            }
+
+            MapBackgroundVariant2D active = GetActiveBackgroundVariant();
+            if (active != null)
+            {
+                if (active.IsSingleLayer)
+                {
+                    return string.Empty;
+                }
+
+                for (int i = 0; i < parallaxSets.Count; i++)
+                {
+                    if (string.Equals(parallaxSets[i].Key, active.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return parallaxSets[i].ThemeName;
+                    }
+                }
+
+                return active.Key;
             }
 
             Transform farLayer = FindDirectChild(backgroundRenderer.transform, ParallaxFarObjectName);
             Transform midLayer = FindDirectChild(backgroundRenderer.transform, ParallaxMidObjectName);
             Transform nearLayer = FindDirectChild(backgroundRenderer.transform, ParallaxNearObjectName);
-            Sprite far = farLayer != null ? farLayer.GetComponent<SpriteRenderer>()?.sprite : null;
+            Sprite far = farLayer != null ? farLayer.GetComponent<SpriteRenderer>()?.sprite : backgroundRenderer.sprite;
             Sprite mid = midLayer != null ? midLayer.GetComponent<SpriteRenderer>()?.sprite : null;
             Sprite near = nearLayer != null ? nearLayer.GetComponent<SpriteRenderer>()?.sprite : null;
             for (int i = 0; i < parallaxSets.Count; i++)
             {
                 ParallaxBackgroundSet candidate = parallaxSets[i];
-                if (candidate.Far == far && candidate.Mid == mid && candidate.Near == near)
+                if (candidate.Far == far &&
+                    (candidate.IsSingleLayer || (candidate.Mid == mid && candidate.Near == near)))
                 {
                     return candidate.ThemeName;
                 }
@@ -1939,6 +2670,8 @@ namespace HanRiverRPG.Editor
             else if (entry.IsThemeAsset || placementSortingOrder == 10)
             {
                 placementSortingOrder = 12;
+                colliderChoice = ColliderChoice.None;
+                snapChoice = SnapChoice.None;
             }
 
             SetPlacementMode(false);
@@ -2093,60 +2826,42 @@ namespace HanRiverRPG.Editor
         {
             if (set == null || !set.IsComplete || backgroundRenderer == null || mapDefinition == null || sceneCamera == null)
             {
-                SetStatus("완성된 배경 세트와 데모 씬 참조를 확인하세요.", MessageType.Error);
+                SetStatus("완성된 배경 세트와 현재 씬 참조를 확인하세요.", MessageType.Error);
                 return;
             }
 
             Undo.IncrementCurrentGroup();
             int undoGroup = Undo.GetCurrentGroup();
-            Undo.SetCurrentGroupName("Apply Three Layer Parallax Background");
+            Undo.SetCurrentGroupName("Activate Map Background Variant");
 
-            GameObject backgroundRoot = backgroundRenderer.gameObject;
-            Undo.RecordObject(backgroundRoot, "Configure Parallax Background Root");
-            Undo.RecordObject(backgroundRoot.transform, "Configure Parallax Background Root");
-            Undo.RecordObject(backgroundRenderer, "Configure Parallax Background Root");
-            if (!ownsSceneMapDefinition)
+            MapBackgroundVariantEditorService.EnsureAllVariants(backgroundRenderer, sceneCamera, true);
+            MapBackgroundVariant2D variant =
+                MapBackgroundVariantEditorService.FindVariantByKey(backgroundRenderer, set.Key);
+            if (variant == null)
             {
-                Undo.RecordObject(mapDefinition, "Change Map Parallax Images");
+                Undo.RevertAllDownToGroup(undoGroup);
+                SetStatus($"'{set.DisplayName}' 배경 프리셋을 만들 수 없습니다.", MessageType.Error);
+                return;
             }
 
-            backgroundRoot.name = BackgroundObjectName;
-            backgroundRoot.transform.position = Vector3.zero;
-            backgroundRoot.transform.localRotation = Quaternion.identity;
-            backgroundRoot.transform.localScale = Vector3.one;
-            backgroundRenderer.sprite = set.Far;
-            backgroundRenderer.sortingOrder = -100;
-            // Keep the original renderer as MapRuntimeContext's stable serialized target. The
-            // visible layers live below it, so runtime data refreshes cannot duplicate the Far art.
-            backgroundRenderer.enabled = false;
-
-            RemoveBackgroundColliders(backgroundRoot);
-            Transform farLayer = EnsureParallaxLayer(backgroundRoot.transform, ParallaxFarObjectName);
-            Transform midLayer = EnsureParallaxLayer(backgroundRoot.transform, ParallaxMidObjectName);
-            Transform nearLayer = EnsureParallaxLayer(backgroundRoot.transform, ParallaxNearObjectName);
-
-            ConfigureParallaxLayer(farLayer, set.Far, -100, 0.05f, 0.02f, 2f);
-            ConfigureParallaxLayer(midLayer, set.Mid, -90, 0.18f, 0.06f, 1f);
-            ConfigureParallaxLayer(nearLayer, set.Near, -80, 0.35f, 0.12f, 0f);
-            SetMapBackgroundData(set.Far, set.Far, set.Mid, set.Near);
-
-            backgroundSprite = set.Far;
+            MapBackgroundVariantEditorService.ActivateVariant(backgroundRenderer, variant, true);
+            SyncActiveVariantToMapData(variant);
             selectedParallaxSetKey = set.Key;
-            EditorUtility.SetDirty(backgroundRenderer);
-            if (!ownsSceneMapDefinition)
+            foreach (SpriteRenderer renderer in MapBackgroundVariantEditorService.GetRenderers(variant))
             {
-                EditorUtility.SetDirty(mapDefinition);
+                if (renderer != null)
+                {
+                    RecordPrefabInstanceOverrides(renderer.gameObject);
+                }
             }
-            RecordPrefabInstanceOverrides(backgroundRoot);
-            RecordPrefabInstanceOverrides(farLayer.gameObject);
-            RecordPrefabInstanceOverrides(midLayer.gameObject);
-            RecordPrefabInstanceOverrides(nearLayer.gameObject);
-            MarkSceneDirty(backgroundRoot.scene);
-            AssetDatabase.SaveAssets();
+
+            RecordPrefabInstanceOverrides(backgroundRenderer.gameObject);
+            MarkSceneDirty(backgroundRenderer.gameObject.scene);
             Undo.CollapseUndoOperations(undoGroup);
             SceneView.RepaintAll();
+            Repaint();
             SetStatus(
-                $"'{set.DisplayName}' Far / Mid / Near 배경을 적용했습니다. 상단의 '씬 + 배치 저장'으로 확정하세요.",
+                $"'{set.DisplayName}' 배경을 활성화했습니다. 기존 레이어 수정값은 유지됩니다.",
                 MessageType.Info);
         }
 
@@ -2286,6 +3001,31 @@ namespace HanRiverRPG.Editor
                 return;
             }
 
+            MapBackgroundVariant2D activeVariant = GetActiveBackgroundVariant();
+            if (activeVariant != null)
+            {
+                List<SpriteRenderer> renderers =
+                    MapBackgroundVariantEditorService.GetRenderers(activeVariant);
+                for (int i = 0; i < renderers.Count; i++)
+                {
+                    SpriteRenderer renderer = renderers[i];
+                    if (renderer != null && renderer.sprite != null)
+                    {
+                        FitRendererToCamera(renderer, true);
+                        ParallaxLayer2D motion = renderer.GetComponent<ParallaxLayer2D>();
+                        if (motion != null)
+                        {
+                            motion.CaptureOrigin();
+                        }
+                    }
+                }
+
+                MarkSceneDirty(backgroundRenderer.gameObject.scene);
+                SceneView.RepaintAll();
+                SetStatus("활성 배경 레이어를 현재 Camera 화면에 맞췄습니다.", MessageType.Info);
+                return;
+            }
+
             if (HasParallaxLayers())
             {
                 Transform root = backgroundRenderer.transform;
@@ -2297,17 +3037,10 @@ namespace HanRiverRPG.Editor
                     if (renderer != null && renderer.sprite != null)
                     {
                         FitRendererToCamera(renderer, true);
-                        ParallaxLayer2D motion = child.GetComponent<ParallaxLayer2D>();
-                        if (motion != null)
-                        {
-                            motion.CaptureOrigin();
-                        }
                     }
                 }
 
                 MarkSceneDirty(backgroundRenderer.gameObject.scene);
-                SceneView.RepaintAll();
-                SetStatus("Far / Mid / Near 레이어를 현재 Camera 화면에 맞췄습니다.", MessageType.Info);
                 return;
             }
 
@@ -2362,6 +3095,19 @@ namespace HanRiverRPG.Editor
                 return;
             }
 
+            List<MapBackgroundVariant2D> variants =
+                MapBackgroundVariantEditorService.FindVariants(backgroundRenderer);
+            if (variants.Count > 0)
+            {
+                for (int i = 0; i < variants.Count; i++)
+                {
+                    Undo.RecordObject(variants[i].gameObject, "Disable Background Variant");
+                    variants[i].SetVisible(false);
+                }
+
+                return;
+            }
+
             string[] layerNames = { ParallaxFarObjectName, ParallaxMidObjectName, ParallaxNearObjectName };
             for (int i = 0; i < layerNames.Length; i++)
             {
@@ -2378,6 +3124,15 @@ namespace HanRiverRPG.Editor
             if (backgroundRenderer == null)
             {
                 return false;
+            }
+
+            MapBackgroundVariant2D active = GetActiveBackgroundVariant();
+            if (active != null)
+            {
+                return !active.IsSingleLayer &&
+                       active.Far != null &&
+                       active.Mid != null &&
+                       active.Near != null;
             }
 
             return FindDirectChild(backgroundRenderer.transform, ParallaxFarObjectName) != null &&
@@ -2712,6 +3467,10 @@ namespace HanRiverRPG.Editor
                 }
 
                 bool sceneSaved = EditorSceneManager.SaveScene(activeScene);
+                if (sceneSaved)
+                {
+                    AssetDatabase.SaveAssets();
+                }
 
                 SetStatus(
                     sceneSaved
@@ -3037,6 +3796,8 @@ namespace HanRiverRPG.Editor
                 }
 
                 int completeParallaxSets = 0;
+                int completeThemeSets = 0;
+                int completeSingleBackgrounds = 0;
                 for (int setIndex = 0; setIndex < window.parallaxSets.Count; setIndex++)
                 {
                     ParallaxBackgroundSet set = window.parallaxSets[setIndex];
@@ -3046,6 +3807,13 @@ namespace HanRiverRPG.Editor
                     }
 
                     completeParallaxSets++;
+                    if (set.IsSingleLayer)
+                    {
+                        completeSingleBackgrounds++;
+                        continue;
+                    }
+
+                    completeThemeSets++;
                     if (!blockAtlases.ContainsKey(set.ThemeName) || !propAtlases.ContainsKey(set.ThemeName))
                     {
                         throw new InvalidOperationException(
@@ -3087,13 +3855,16 @@ namespace HanRiverRPG.Editor
                     }
                 }
 
-                if (completeParallaxSets != 11)
+                if (completeParallaxSets != 12 ||
+                    completeThemeSets != 11 ||
+                    completeSingleBackgrounds != 1)
                 {
                     throw new InvalidOperationException(
-                        $"Expected 11 complete parallax themes, found {completeParallaxSets}.");
+                        "Expected 11 complete parallax themes and one complete single background, found " +
+                        $"themes={completeThemeSets}, single={completeSingleBackgrounds}, total={completeParallaxSets}.");
                 }
 
-                return "Full theme atlas validation passed | themes=11 | new sprites=308 | " +
+                return "Full theme atlas validation passed | backgrounds=12 (themes=11, single=1) | new sprites=308 | " +
                        "existing sprites=148 | HUD palette=456 | recommendations=28 per theme";
             }
             finally
@@ -3160,11 +3931,12 @@ namespace HanRiverRPG.Editor
 
                 window.colliderChoice = ColliderChoice.PolygonCollider2D;
                 window.SelectCatalogSprite(propEntry);
-                if (window.colliderChoice != ColliderChoice.PolygonCollider2D ||
+                if (window.colliderChoice != ColliderChoice.None ||
+                    window.snapChoice != SnapChoice.None ||
                     window.placementSortingOrder != 12)
                 {
                     throw new InvalidOperationException(
-                        "Theme Props did not preserve the selected collider while choosing world order 12.");
+                        "Theme Props did not switch to free placement without collision at world order 12.");
                 }
 
                 GameObject propPreview = CreatePreviewSpritePlacement(
@@ -3177,10 +3949,10 @@ namespace HanRiverRPG.Editor
                     propPreview,
                     propEntry.Sprite,
                     12,
-                    typeof(PolygonCollider2D));
+                    null);
 
                 return $"Theme placement passed | theme={preferredTheme} | " +
-                       "Blocks=order10+Box | Props=order12+selected collider | isolated preview scene";
+                       "Blocks=order10+Box+grid | Props=order12+no collider+free placement | isolated preview scene";
             }
             finally
             {
@@ -3256,12 +4028,14 @@ namespace HanRiverRPG.Editor
         {
             SpriteRenderer renderer = placed != null ? placed.GetComponent<SpriteRenderer>() : null;
             Collider2D collider = placed != null ? placed.GetComponent<Collider2D>() : null;
+            bool colliderMatches = expectedColliderType == null
+                ? collider == null
+                : collider != null && collider.GetType() == expectedColliderType;
             if (placed == null ||
                 renderer == null ||
                 renderer.sprite != expectedSprite ||
                 renderer.sortingOrder != expectedOrder ||
-                collider == null ||
-                collider.GetType() != expectedColliderType)
+                !colliderMatches)
             {
                 throw new InvalidOperationException(
                     "A themed palette item was placed with incorrect sprite, order, or collider defaults.");

@@ -90,7 +90,9 @@ namespace HanRiverRPG.Editor
             }
             ClearCharacterImage(character);
 
-            Sprite enemySprite = CreateEnemySprite();
+            // Keep the optional training-enemy art asset available for designers, but do not
+            // place any monster instances in a newly generated scene.
+            CreateEnemySprite();
             Sprite platformSprite = CreatePlatformSprite();
             // Create the Tile after procedural sprite saves; AssetDatabase saves can
             // invalidate earlier UnityEngine.Object handles during a batch build.
@@ -100,8 +102,7 @@ namespace HanRiverRPG.Editor
                 character,
                 skills,
                 backgroundSprite,
-                pathTile,
-                enemySprite);
+                pathTile);
 
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
@@ -297,8 +298,7 @@ namespace HanRiverRPG.Editor
             CharacterDefinition character,
             SkillDefinition[] skills,
             Sprite backgroundSprite,
-            Tile pathTile,
-            Sprite enemySprite)
+            Tile pathTile)
         {
             Scene scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
 
@@ -336,9 +336,6 @@ namespace HanRiverRPG.Editor
             CreateWorldBoundary(environmentRoot.transform, "Right Boundary", 8.35f);
 
             GameObject player = CreatePlayer(character, skills);
-            CreateEnemy(environmentRoot.transform, enemySprite, player.transform, "Training Slime A", new Vector2(-0.9f, -2.55f), new Color32(87, 205, 154, 255), 60f, 0.65f);
-            CreateEnemy(environmentRoot.transform, enemySprite, player.transform, "Training Slime B", new Vector2(2.45f, -2.55f), new Color32(108, 183, 232, 255), 85f, 0.85f);
-            CreateEnemy(environmentRoot.transform, enemySprite, player.transform, "Training Slime C", new Vector2(6.0f, -2.55f), new Color32(226, 142, 191, 255), 120f, 1.0f);
             MapContentPersistence.RestoreUnder(environmentRoot.transform, DemoScenePath);
 
             CameraFollow2D follow = cameraObject.AddComponent<CameraFollow2D>();
@@ -433,39 +430,10 @@ namespace HanRiverRPG.Editor
             renderer.sortingOrder = 10;
             tilemapObject.AddComponent<TilemapCollider2D>();
 
-            // Main road: three block rows. Every visible collision surface is a tile.
-            for (int x = -9; x <= 8; x++)
-            {
-                tilemap.SetTile(new Vector3Int(x, -3, 0), pathTile);
-                tilemap.SetTile(new Vector3Int(x, -4, 0), pathTile);
-                tilemap.SetTile(new Vector3Int(x, -5, 0), pathTile);
-            }
-
-            // Raised paths demonstrate that the map is assembled from editable blocks.
-            for (int x = -5; x <= -3; x++)
-            {
-                tilemap.SetTile(new Vector3Int(x, -2, 0), pathTile);
-            }
-
-            for (int x = 2; x <= 5; x++)
-            {
-                tilemap.SetTile(new Vector3Int(x, -2, 0), pathTile);
-            }
-
-            for (int x = 3; x <= 5; x++)
-            {
-                tilemap.SetTile(new Vector3Int(x, -1, 0), pathTile);
-            }
-
-            for (int x = -1; x <= 1; x++)
-            {
-                tilemap.SetTile(new Vector3Int(x, 0, 0), pathTile);
-            }
-
-            tilemap.RefreshAllTiles();
-            tilemap.CompressBounds();
+            // A new demo intentionally starts with no road. The Grid/Tilemap/render/collision
+            // structure remains ready for painting, and pathTile stays available in the palette.
             EditorUtility.SetDirty(tilemap);
-            Debug.Log($"Han River RPG: placed {tilemap.GetUsedTilesCount()} path tile type(s) in bounds {tilemap.cellBounds}.");
+            Debug.Log("Han River RPG: created an empty editable path Tilemap.");
         }
 
         private static void CreateWorldBoundary(Transform parent, string name, float x)

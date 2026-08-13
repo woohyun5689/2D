@@ -59,11 +59,22 @@ namespace HanRiverRPG.Editor
             Require(player.GetComponent<PlayerCombat>() != null, "PlayerCombat is missing.");
             Require(player.GetComponent<Damageable>() != null, "Player Damageable is missing.");
 
-            Tilemap tilemap = UnityEngine.Object.FindFirstObjectByType<Tilemap>(FindObjectsInactive.Include);
+            GameObject blockMap = GameObject.Find(MapContentPersistence.BlockMapRootName);
+            Require(blockMap != null, "Editable path Grid root is missing.");
+            Require(blockMap.GetComponent<Grid>() != null, "Editable path Grid component is missing.");
+            Tilemap tilemap = blockMap.GetComponentInChildren<Tilemap>(true);
             Require(tilemap != null, "Editable path Tilemap is missing.");
             int placedTileCount = CountPlacedTiles(tilemap);
-            Require(placedTileCount >= 60, $"Expected at least 60 path blocks, found {placedTileCount}.");
+            Require(placedTileCount == 0,
+                $"The default demo path must start empty, but found {placedTileCount} placed blocks.");
+            Require(tilemap.GetComponent<TilemapRenderer>() != null, "TilemapRenderer is missing.");
             Require(tilemap.GetComponent<TilemapCollider2D>() != null, "TilemapCollider2D is missing.");
+
+            DummyEnemy[] defaultEnemies = UnityEngine.Object.FindObjectsByType<DummyEnemy>(
+                FindObjectsInactive.Include,
+                FindObjectsSortMode.None);
+            Require(defaultEnemies.Length == 0,
+                $"The default demo must not contain monster instances, but found {defaultEnemies.Length}.");
 
             GameObject background = GameObject.Find("Pixel Korean Spring Town");
             Require(background != null, "Background object is missing.");
@@ -107,7 +118,7 @@ namespace HanRiverRPG.Editor
             Require(sceneRegistered, "Demo scene is not enabled in Build Settings.");
 
             Debug.Log(
-                $"Han River RPG validation passed: {placedTileCount} editable path blocks, " +
+                $"Han River RPG validation passed: empty editable path, {defaultEnemies.Length} monsters, " +
                 $"{character.StartingSkills.Count} skills, preserved character information, " +
                 "unassigned character art, separate non-colliding background, point-filtered art.");
         }

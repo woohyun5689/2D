@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("status", "validate", "rebuild", "preview", "open", "commands", "pipeline")]
+    [ValidateSet("status", "validate", "rebuild", "preview", "backgrounds", "clear-defaults", "open", "commands", "pipeline")]
     [string] $Action = "status"
 )
 
@@ -63,6 +63,8 @@ $projectCommands = @{
     validate = "hanriver_validate_demo"
     rebuild = "hanriver_rebuild_demo"
     preview = "hanriver_capture_preview"
+    backgrounds = "hanriver_prepare_backgrounds"
+    "clear-defaults" = "hanriver_clear_default_encounters"
 }
 
 if ($Action -eq "open") {

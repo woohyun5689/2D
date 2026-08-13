@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -13,6 +14,18 @@ namespace HanRiverRPG.Editor
     /// </summary>
     internal sealed class HanRiverMapCanvasRenderer : IDisposable
     {
+        private readonly struct RendererVisibilityState
+        {
+            internal RendererVisibilityState(Renderer renderer)
+            {
+                Renderer = renderer;
+                ForceRenderingOff = renderer.forceRenderingOff;
+            }
+
+            internal Renderer Renderer { get; }
+            internal bool ForceRenderingOff { get; }
+        }
+
         private const string CameraName = "Han River Map Canvas Camera";
         private const string TextureName = "Han River Map Canvas Texture";
         private const int DepthBufferBits = 24;
@@ -96,6 +109,8 @@ namespace HanRiverRPG.Editor
                 return;
             }
 
+            List<RendererVisibilityState> hiddenRenderers =
+                HideRenderersOutsideScene(scene);
             RenderTexture previousActive = RenderTexture.active;
             try
             {
@@ -104,12 +119,59 @@ namespace HanRiverRPG.Editor
             }
             finally
             {
+                RestoreRendererVisibility(hiddenRenderers);
                 RenderTexture.active = previousActive;
             }
 
             if (currentEvent != null)
             {
                 GUI.DrawTexture(destination, renderTexture, ScaleMode.StretchToFill, false);
+            }
+        }
+
+        private static List<RendererVisibilityState> HideRenderersOutsideScene(Scene targetScene)
+        {
+            var states = new List<RendererVisibilityState>();
+            for (int sceneIndex = 0; sceneIndex < SceneManager.sceneCount; sceneIndex++)
+            {
+                Scene candidate = SceneManager.GetSceneAt(sceneIndex);
+                if (!candidate.IsValid() ||
+                    !candidate.isLoaded ||
+                    candidate.handle == targetScene.handle)
+                {
+                    continue;
+                }
+
+                GameObject[] roots = candidate.GetRootGameObjects();
+                for (int rootIndex = 0; rootIndex < roots.Length; rootIndex++)
+                {
+                    Renderer[] renderers = roots[rootIndex].GetComponentsInChildren<Renderer>(true);
+                    for (int rendererIndex = 0; rendererIndex < renderers.Length; rendererIndex++)
+                    {
+                        Renderer renderer = renderers[rendererIndex];
+                        if (renderer == null)
+                        {
+                            continue;
+                        }
+
+                        states.Add(new RendererVisibilityState(renderer));
+                        renderer.forceRenderingOff = true;
+                    }
+                }
+            }
+
+            return states;
+        }
+
+        private static void RestoreRendererVisibility(List<RendererVisibilityState> states)
+        {
+            for (int index = states.Count - 1; index >= 0; index--)
+            {
+                RendererVisibilityState state = states[index];
+                if (state.Renderer != null)
+                {
+                    state.Renderer.forceRenderingOff = state.ForceRenderingOff;
+                }
             }
         }
 

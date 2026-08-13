@@ -1,5 +1,11 @@
 # Han River RPG - Unity 6 Pixel Prototype
 
+## 기본 데모 배치 상태
+
+- `KoreanTownDemo`의 길 Tilemap은 빈 상태로 시작합니다. Grid, Tilemap, TilemapRenderer, TilemapCollider2D와 길 블록 에셋은 유지되므로 에디터에서 직접 길을 그릴 수 있습니다.
+- 데모 씬에는 기본 몬스터가 배치되지 않습니다. 몬스터 스크립트와 연습용 몬스터 에셋은 프로젝트에 그대로 남아 있어 필요할 때 직접 배치할 수 있습니다.
+- `Build or Refresh Demo`를 실행해도 기본 길이나 몬스터를 새로 만들지 않습니다. 이미 저장한 사용자 배치는 씬별 배치 저장본에서 복구됩니다.
+
 Unity `6000.3.15f1`용으로 만든 한국 배경의 캐주얼 2D 횡스크롤 RPG 프로토타입입니다.
 
 ## 바로 실행하기
